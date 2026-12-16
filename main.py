@@ -6,6 +6,17 @@ import urllib.request
 
 import flet as ft
 
+from logic import (
+    build_report,
+    fmt_money,
+    fmt_qty,
+    match_local,
+    merge_receipts,
+    normalize_receipt,
+    num_or_none,
+    parse_number,
+)
+
 try:
     from flet_webview_all import FletWebviewAll
 except Exception:
@@ -36,28 +47,6 @@ COL_QTE, COL_PU, COL_MT, COL_DEL = 54, 72, 76, 36  # عرض الأعمدة ال�
 # ---------------------------------------------------------------------------
 # منطق خالص (بدون واجهة) لسهولة الاختبار
 # ---------------------------------------------------------------------------
-def parse_number(text, default=0.0) -> float:
-    """يحوّل نصاً مثل '250' أو '250,5' أو '1 250.50 DA' إلى رقم."""
-    cleaned = re.sub(r"[^\d,.\-]", "", str(text or "")).replace(",", ".")
-    if cleaned.count(".") > 1:  # 1.250.50 -> 1250.50
-        head, _, tail = cleaned.rpartition(".")
-        cleaned = head.replace(".", "") + "." + tail
-    try:
-        return float(cleaned)
-    except ValueError:
-        return default
-
-
-def fmt_money(value: float) -> str:
-    """1250 -> '1 250' ؛ 1250.5 -> '1 250,50'"""
-    value = round(float(value), 2)
-    if value == int(value):
-        s = f"{int(value):,}"
-    else:
-        s = f"{value:,.2f}"
-    return s.replace(",", " ").replace(".", ",")
-
-
 def parse_product(raw: str):
     """يستخرج (اسم المنتوج، السعر أو None) من نص رمز QR.
 
@@ -110,18 +99,11 @@ def extract_json(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
-def analyze_product_image(api_key: str, image_b64: str, media_type: str = "image/jpeg") -> dict:
-    """يرسل صورة المنتوج إلى Gemini ويعيد {'name': ..., 'details': ...}. عملية شبكة (تُنفَّذ في خيط خلفي)."""
+def _gemini_text(api_key: str, parts: list, temperature: float = 0.1) -> str:
+    """يستدعي Gemini ويعيد النص الناتج (JSON). عملية شبكة تُنفَّذ في خيط خلفي."""
     body = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": VISION_PROMPT},
-                    {"inline_data": {"mime_type": media_type, "data": image_b64}},
-                ]
-            }
-        ],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+        "contents": [{"parts": parts}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
     }
     payload = json.dumps(body).encode("utf-8")
     last_error = "تعذر الاتصال"
@@ -133,7 +115,7 @@ def analyze_product_image(api_key: str, image_b64: str, media_type: str = "image
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
@@ -148,12 +130,65 @@ def analyze_product_image(api_key: str, image_b64: str, media_type: str = "image
             if exc.code in (400, 401, 403) and "key" in msg.lower():
                 raise RuntimeError("مفتاح API غير صحيح") from exc
             raise RuntimeError(msg or f"خطأ {exc.code}") from exc
-
-        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in parts)
-        result = extract_json(text)
-        return {"name": str(result.get("name", "")).strip(), "details": str(result.get("details", "")).strip()}
+        cand = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in cand)
     raise RuntimeError(last_error)
+
+
+def analyze_product_image(api_key: str, image_b64: str, media_type: str = "image/jpeg") -> dict:
+    """صورة منتوج -> {'name': ..., 'details': ...}"""
+    text = _gemini_text(
+        api_key, [{"text": VISION_PROMPT}, {"inline_data": {"mime_type": media_type, "data": image_b64}}]
+    )
+    result = extract_json(text)
+    return {"name": str(result.get("name", "")).strip(), "details": str(result.get("details", "")).strip()}
+
+
+RECEIPT_PROMPT = (
+    "You are reading a photo of a store receipt (supermarket ticket). It may be crumpled, blurry, torn or "
+    "only partly visible. Return ONLY a JSON object, no markdown: "
+    '{"lines":[{"name":string,"qty":number|null,"pu":number|null,"mt":number|null}],"total":number|null}. '
+    "Rules: one entry per purchased item, in printed order. name = the product name exactly as printed "
+    "(keep abbreviations; join the two printed lines of a wrapped name). qty = the printed quantity as a number "
+    '(e.g. "1x" -> 1, "0,06x" -> 0.06, "2.00" -> 2). pu = unit price and mt = line amount, as printed, '
+    'numbers only without currency or spaces (e.g. "1 250,00" -> 1250). '
+    "total = the final amount to pay (TOTAL A PAYER, A payer, Total TTC), NOT the amounts paid, received or "
+    "change (REGLE, RESTE A REGLER, Percu, Monnaie). "
+    "Never guess or invent: if a value is illegible or cut off use null. Skip headers, footers, dates, QR codes "
+    'and loyalty messages. If no receipt is visible return {"lines":[],"total":null}.'
+)
+
+
+def read_receipt_image(api_key: str, image_b64: str, media_type: str = "image/jpeg") -> dict:
+    """صورة قسيمة -> {'lines': [{name, qty, pu, mt}], 'total': float|None} بعد تنظيف الأرقام."""
+    text = _gemini_text(
+        api_key, [{"text": RECEIPT_PROMPT}, {"inline_data": {"mime_type": media_type, "data": image_b64}}]
+    )
+    return normalize_receipt(extract_json(text))
+
+
+def match_names_ai(api_key: str, table_names: list, receipt_names: list) -> list:
+    """يطابق الأسماء المتبقية بين الجدول والقسيمة. يعيد [(table_idx, receipt_idx), ...]"""
+    prompt = (
+        "Two lists of product names from the same shopping trip. List A: names the user typed or read from "
+        "product packaging. List B: names printed on a store receipt, often abbreviated or truncated. "
+        "Pair the entries that are the same product (same brand, type and size). Be strict: if unsure, do not "
+        'pair. Return ONLY JSON {"pairs":[[a_index,b_index],...]} using the indices shown.\n'
+        f"A: {json.dumps(dict(enumerate(table_names)), ensure_ascii=False)}\n"
+        f"B: {json.dumps(dict(enumerate(receipt_names)), ensure_ascii=False)}"
+    )
+    result = extract_json(_gemini_text(api_key, [{"text": prompt}], temperature=0.0))
+    pairs, used_a, used_b = [], set(), set()
+    for item in result.get("pairs") or []:
+        try:
+            a, b = int(item[0]), int(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if 0 <= a < len(table_names) and 0 <= b < len(receipt_names) and a not in used_a and b not in used_b:
+            pairs.append((a, b))
+            used_a.add(a)
+            used_b.add(b)
+    return pairs
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +272,7 @@ def main(page: ft.Page):
 
     def make_row(line: dict) -> ft.Control:
         def on_qty(e):
-            line["qty"] = max(0, int(parse_number(e.control.value)))
+            line["qty"] = max(0.0, parse_number(e.control.value))
             refresh_totals()
             page.update()
 
@@ -271,7 +306,7 @@ def main(page: ft.Page):
                             ft.Text(line.get("details", ""), size=11, color=MUTED, visible=bool(line.get("details"))),
                         ],
                     ),
-                    num_field(str(line["qty"]), COL_QTE, on_qty),
+                    num_field(fmt_qty(line["qty"]), COL_QTE, on_qty),
                     num_field(fmt_money(line["pu"]) if line["pu"] else "", COL_PU, on_pu),
                     ft.Container(content=line["mt_text"], width=COL_MT, alignment=ft.Alignment.CENTER),
                     ft.IconButton(
@@ -300,7 +335,7 @@ def main(page: ft.Page):
         page.update()
 
     # ---------- إضافة منتوج ----------
-    def add_product(name: str, price: float | None = None, qty: int = 1, details: str = ""):
+    def add_product(name: str, price: float | None = None, qty: float = 1.0, details: str = ""):
         name = (name or "").strip()
         if not name:
             return
@@ -311,7 +346,7 @@ def main(page: ft.Page):
                 if price:
                     line["pu"] = price
                     known_prices[name.lower()] = price
-                status_text.value = f"تمت زيادة الكمية: {name} (×{line['qty']})"
+                status_text.value = f"تمت زيادة الكمية: {name} (×{fmt_qty(line['qty'])})"
                 rebuild()
                 return
         pu = price if price is not None else known_prices.get(name.lower(), 0.0)
@@ -353,7 +388,9 @@ def main(page: ft.Page):
             status_text.value = "اكتب اسم المنتوج أولاً"
             page.update()
             return
-        qty = max(1, int(parse_number(qty_field.value, 1)))
+        qty = parse_number(qty_field.value, 1.0)
+        if qty <= 0:
+            qty = 1.0
         price = parse_number(pu_field.value) or None
         pending_card.visible = False
         pending_img.visible = False
@@ -468,6 +505,258 @@ def main(page: ft.Page):
         ),
     )
 
+    # ---------- التحقق من القسيمة ----------
+    receipt: dict = {"lines": [], "total": None}
+    receipt_rows = ft.Column(spacing=0, scroll=ft.ScrollMode.AUTO, expand=True)
+    receipt_info = ft.Text("", size=12, color=MUTED)
+    receipt_total_field = ft.TextField(
+        label="المجموع المطبوع في القسيمة (total a payer)", dense=True, text_size=13, border_color=BORDER,
+        keyboard_type=ft.KeyboardType.NUMBER, expand=True,
+    )
+    report_col = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, expand=True)
+    RECEIPT_URL = CAPTURE_URL + "?kind=receipt&max=2200&q=0.9"
+
+    def notify(msg: str):
+        status_text.value = msg
+        receipt_info.value = msg
+        page.update()
+
+    def show_view(name: str):
+        main_view.visible = name == "main"
+        receipt_view.visible = name == "receipt"
+        report_view.visible = name == "report"
+        scanner_holder.visible = False
+        page.update()
+
+    def refresh_receipt_sum():
+        n = len(receipt["lines"])
+        s_lines = sum(l["mt"] for l in receipt["lines"])
+        receipt_info.value = f"{n} سطر مقروء — مجموع الأسطر: {fmt_money(s_lines)} {CURRENCY}"
+
+    def make_receipt_row(line: dict) -> ft.Control:
+        def field(key, value, width, numeric=True):
+            def on_change(e):
+                line[key] = parse_number(e.control.value, 0.0) if numeric else e.control.value
+                refresh_receipt_sum()
+                page.update()
+            return ft.TextField(
+                value=value, width=width, dense=True, text_size=12, border_color=BORDER,
+                text_align=ft.TextAlign.CENTER if numeric else ft.TextAlign.START,
+                keyboard_type=ft.KeyboardType.NUMBER if numeric else ft.KeyboardType.TEXT,
+                content_padding=ft.Padding(left=3, right=3, top=6, bottom=6), on_change=on_change,
+                expand=not numeric,
+            )
+
+        def on_delete(e):
+            if line in receipt["lines"]:
+                receipt["lines"].remove(line)
+            rebuild_receipt()
+
+        return ft.Container(
+            padding=ft.Padding(left=6, right=6, top=3, bottom=3),
+            border=ft.Border(bottom=ft.BorderSide(1, "#E2E8F0")),
+            content=ft.Row(
+                spacing=3,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    field("name", line["name"], None, numeric=False),
+                    field("qty", fmt_qty(line["qty"]), 46),
+                    field("pu", fmt_money(line["pu"]), 62),
+                    field("mt", fmt_money(line["mt"]), 66),
+                    ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_color="#B91C1C", icon_size=18, width=34,
+                                  on_click=on_delete),
+                ],
+            ),
+        )
+
+    def rebuild_receipt():
+        receipt_rows.controls = [make_receipt_row(l) for l in receipt["lines"]]
+        total = receipt["total"]
+        receipt_total_field.value = fmt_money(total) if total is not None else ""
+        refresh_receipt_sum()
+        page.update()
+
+    async def _read_receipt(raw: str):
+        b64 = (raw or "").split(",", 1)[-1].strip()
+        if not b64:
+            notify("لم تصل الصورة، أعد المحاولة")
+            return
+        notify("جاري قراءة القسيمة... (قد تستغرق عدة ثوانٍ)")
+        try:
+            data = await asyncio.to_thread(read_receipt_image, api_key, b64)
+        except Exception as exc:
+            notify(f"تعذرت قراءة القسيمة ({exc})")
+            return
+        if not data["lines"]:
+            notify("لم أستطع قراءة أسطر القسيمة — صوّرها من الأعلى وفي إضاءة أفضل")
+            return
+        merged = merge_receipts(receipt, data)
+        receipt["lines"], receipt["total"] = merged["lines"], merged["total"]
+        rebuild_receipt()
+        receipt_info.value = "راجع الأرقام وصحّح أي قراءة خاطئة قبل المقارنة. " + receipt_info.value
+        show_view("receipt")
+
+    KIND_META = {
+        "total": ("فرق في المجموع النهائي", "#B91C1C", ft.Icons.ERROR_OUTLINE),
+        "receipt_total": ("مجموع القسيمة غير متسق", "#B45309", ft.Icons.WARNING_AMBER),
+        "price": ("فرق في السعر", "#EA580C", ft.Icons.WARNING_AMBER),
+        "qty": ("فرق في الكمية", "#2563EB", ft.Icons.WARNING_AMBER),
+        "missing": ("في جدولك وليس في القسيمة", "#B91C1C", ft.Icons.REMOVE_CIRCLE_OUTLINE),
+        "extra": ("في القسيمة وليس في جدولك", "#7C3AED", ft.Icons.ADD_CIRCLE_OUTLINE),
+        "receipt_math": ("خطأ حسابي في القسيمة", "#B45309", ft.Icons.CALCULATE),
+    }
+
+    def render_report(rep: dict, ai_note: str = ""):
+        cards: list[ft.Control] = []
+        if rep["ok"]:
+            head_color, head_text = "#15803D", "القسيمة مطابقة لجدولك ✔"
+        else:
+            n = len(rep["issues"])
+            head_color, head_text = "#B91C1C", f"تم العثور على {n} ملاحظة"
+        delta = rep["total_delta"]
+        cards.append(ft.Container(
+            bgcolor=head_color, border_radius=10, padding=12,
+            content=ft.Column(spacing=4, tight=True, controls=[
+                ft.Text(head_text, size=16, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
+                ft.Text(f"جدولك: {fmt_money(rep['table_total'])} {CURRENCY}", size=13, color="#FFFFFF"),
+                ft.Text(f"القسيمة: {fmt_money(rep['receipt_total'])} {CURRENCY}", size=13, color="#FFFFFF"),
+                ft.Text(f"الفرق: {'+' if delta > 0 else ''}{fmt_money(delta)} {CURRENCY}", size=13,
+                        weight=ft.FontWeight.BOLD, color="#FFFFFF"),
+            ]),
+        ))
+        for issue in rep["issues"]:
+            title, color, icon = KIND_META.get(issue["kind"], ("ملاحظة", "#475569", ft.Icons.INFO_OUTLINE))
+            cards.append(ft.Container(
+                bgcolor="#FFFFFF", border_radius=10, padding=10,
+                border=ft.Border(left=ft.BorderSide(5, color), top=ft.BorderSide(1, BORDER),
+                                 right=ft.BorderSide(1, BORDER), bottom=ft.BorderSide(1, BORDER)),
+                content=ft.Row(vertical_alignment=ft.CrossAxisAlignment.START, spacing=8, controls=[
+                    ft.Icon(icon, color=color, size=20),
+                    ft.Column(spacing=2, expand=True, tight=True, controls=[
+                        ft.Text(title, size=12, weight=ft.FontWeight.BOLD, color=color),
+                        ft.Text(issue["name"], size=13, weight=ft.FontWeight.BOLD, color=TEXT),
+                        ft.Text(issue["detail"], size=12, color=MUTED),
+                    ]),
+                ]),
+            ))
+        if rep["explain"] and abs(delta) > 0.51:
+            rows = [ft.Text("تفسير فرق المجموع", size=13, weight=ft.FontWeight.BOLD, color=TEXT)]
+            for e in rep["explain"]:
+                sign = "+" if e["delta"] > 0 else ""
+                rows.append(ft.Text(f"• {e['name']}: {sign}{fmt_money(e['delta'])}", size=12, color=MUTED))
+            if rep["unexplained"]:
+                rows.append(ft.Text(
+                    f"• غير مفسَّر بالأسطر: {fmt_money(rep['unexplained'])} (خصم أو رسم أو سطر لم يُقرأ؟)",
+                    size=12, color="#B45309"))
+            cards.append(ft.Container(bgcolor="#FFFFFF", border_radius=10, padding=10,
+                                      border=ft.Border.all(1, BORDER),
+                                      content=ft.Column(spacing=3, tight=True, controls=rows)))
+        if ai_note:
+            cards.append(ft.Text(ai_note, size=12, color="#B45309"))
+        report_col.controls = cards
+
+    async def _compare():
+        receipt["total"] = num_or_none(receipt_total_field.value)
+        if not receipt["lines"]:
+            notify("لا توجد أسطر للمقارنة")
+            return
+        table_lines = [{"name": l["name"], "qty": l["qty"], "pu": l["pu"]} for l in lines]
+        pairs, left_t, left_r = match_local(table_lines, receipt["lines"])
+        ai_note = ""
+        if left_t and left_r:
+            notify("جاري مطابقة الأسماء المتبقية...")
+            try:
+                extra = await asyncio.to_thread(
+                    match_names_ai, api_key,
+                    [table_lines[i]["name"] for i in left_t],
+                    [receipt["lines"][i]["name"] for i in left_r],
+                )
+                pairs += [(left_t[a], left_r[b]) for a, b in extra]
+            except Exception as exc:
+                ai_note = f"تعذرت المطابقة الذكية للأسماء المتبقية ({exc}) — ظهرت كعناصر غير متطابقة."
+        rep = build_report(table_lines, receipt, pairs)
+        render_report(rep, ai_note)
+        show_view("report")
+
+    def on_compare(e):
+        page.run_task(_compare)
+
+    def on_receipt_more(e):
+        page.run_task(_open_webview, RECEIPT_URL, "receipt")
+
+    def on_receipt_cancel(e=None):
+        receipt["lines"], receipt["total"] = [], None
+        show_view("main")
+
+    def on_back_to_review(e):
+        show_view("receipt")
+
+    def on_verify_click(e):
+        if not lines:
+            status_text.value = "أضف منتوجات إلى الجدول أولاً ثم تحقق من القسيمة"
+            page.update()
+            return
+        if not api_key:
+            status_text.value = "أدخل مفتاح API أولاً من أيقونة الإعدادات ⚙"
+            settings_card.visible = True
+            page.update()
+            return
+        if not use_inapp:
+            status_text.value = "قراءة القسيمة متاحة داخل تطبيق الهاتف فقط"
+            page.update()
+            return
+        receipt["lines"], receipt["total"] = [], None
+        page.run_task(_open_webview, RECEIPT_URL, "receipt")
+
+    def view_header(title: str, hint: ft.Control | None = None) -> list:
+        items: list[ft.Control] = [ft.Text(title, size=16, weight=ft.FontWeight.BOLD, color=TEXT)]
+        if hint is not None:
+            items.append(hint)
+        return items
+
+    receipt_head = ft.Container(
+        bgcolor=PRIMARY,
+        border_radius=ft.BorderRadius(top_left=10, top_right=10, bottom_left=0, bottom_right=0),
+        padding=ft.Padding(left=6, right=6, top=8, bottom=8),
+        content=ft.Row(spacing=3, controls=[
+            ft.Text("article", size=12, weight=ft.FontWeight.BOLD, color="#FFFFFF", expand=True),
+            ft.Text("qte", size=12, weight=ft.FontWeight.BOLD, color="#FFFFFF", width=46, text_align=ft.TextAlign.CENTER),
+            ft.Text("pu", size=12, weight=ft.FontWeight.BOLD, color="#FFFFFF", width=62, text_align=ft.TextAlign.CENTER),
+            ft.Text("mt", size=12, weight=ft.FontWeight.BOLD, color="#FFFFFF", width=66, text_align=ft.TextAlign.CENTER),
+            ft.Container(width=34),
+        ]),
+    )
+
+    receipt_view = ft.Column(
+        visible=False, expand=True, spacing=8,
+        controls=view_header("مراجعة قراءة القسيمة", receipt_info) + [
+            ft.Container(
+                expand=True, bgcolor="#FFFFFF", border_radius=10, border=ft.Border.all(1.5, BORDER),
+                content=ft.Column(spacing=0, expand=True, controls=[receipt_head, receipt_rows]),
+            ),
+            ft.Row(controls=[receipt_total_field]),
+            ft.Row(spacing=8, controls=[
+                ft.Button("قارن بجدولي", icon=ft.Icons.COMPARE_ARROWS, bgcolor="#15803D", color="#FFFFFF",
+                          expand=True, height=48, on_click=on_compare),
+            ]),
+            ft.Row(spacing=8, controls=[
+                ft.OutlinedButton("إضافة صورة أخرى", icon=ft.Icons.ADD_A_PHOTO, expand=True, on_click=on_receipt_more),
+                ft.TextButton("إلغاء", on_click=on_receipt_cancel),
+            ]),
+        ],
+    )
+
+    report_view = ft.Column(
+        visible=False, expand=True, spacing=8,
+        controls=view_header("نتيجة المقارنة") + [
+            report_col,
+            ft.Row(spacing=8, controls=[
+                ft.OutlinedButton("رجوع للمراجعة", icon=ft.Icons.EDIT, expand=True, on_click=on_back_to_review),
+                ft.Button("إغلاق", bgcolor=PRIMARY, color="#FFFFFF", on_click=on_receipt_cancel),
+            ]),
+        ],
+    )
+
     # ---------- الماسح / الكاميرا داخل التطبيق ----------
     async def _open_url_async(target: str):
         try:
@@ -479,7 +768,10 @@ def main(page: ft.Page):
     def close_scanner(e=None):
         scanner_holder.controls = []
         scanner_holder.visible = False
-        main_view.visible = True
+        if scan_mode == "receipt" and receipt["lines"]:
+            receipt_view.visible = True
+        else:
+            main_view.visible = True
         page.update()
 
     def on_js_message(e):
@@ -487,6 +779,8 @@ def main(page: ft.Page):
         close_scanner()
         if scan_mode == "photo":
             page.run_task(_analyze_photo, raw)
+        elif scan_mode == "receipt":
+            page.run_task(_read_receipt, raw)
         else:
             handle_scanned(raw)
 
@@ -518,7 +812,12 @@ def main(page: ft.Page):
         ]
         scanner_holder.visible = True
         main_view.visible = False
-        status_text.value = "وجّه الكاميرا نحو المنتوج" if mode == "photo" else "وجّه الكاميرا نحو الرمز"
+        receipt_view.visible = False
+        report_view.visible = False
+        status_text.value = {
+            "photo": "وجّه الكاميرا نحو المنتوج",
+            "receipt": "صوّر القسيمة كاملة بإضاءة جيدة",
+        }.get(mode, "وجّه الكاميرا نحو الرمز")
         page.update()
 
     def on_scan_click(e):
@@ -595,6 +894,14 @@ def main(page: ft.Page):
         ],
     )
 
+    bottom_row = ft.Row(
+        spacing=6,
+        controls=[
+            big_button(ft.Icons.RECEIPT_LONG, "تحقق من القسيمة", "#334155", on_verify_click),
+            ft.IconButton(icon=ft.Icons.DELETE_SWEEP, icon_color="#B91C1C", tooltip="مسح التذكرة", on_click=on_clear),
+        ],
+    )
+
     table_card = ft.Container(
         expand=True,
         bgcolor="#FFFFFF",
@@ -627,7 +934,7 @@ def main(page: ft.Page):
             pending_card,
             table_card,
             total_bar,
-            ft.TextButton("مسح التذكرة", icon=ft.Icons.DELETE_SWEEP, on_click=on_clear),
+            bottom_row,
         ],
     )
 
@@ -641,6 +948,8 @@ def main(page: ft.Page):
             actions=[ft.IconButton(icon=ft.Icons.SETTINGS, icon_color="#FFFFFF", on_click=toggle_settings)],
         ),
         main_view,
+        receipt_view,
+        report_view,
         scanner_holder,
     )
     rebuild()
