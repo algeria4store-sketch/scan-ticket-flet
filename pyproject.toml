@@ -1,0 +1,24 @@
+# إعدادات تطبيق ScanTicket.
+# يقرأها الأمر `flet build` تلقائياً.
+
+[project]
+name = "scanticket"             # يصير جزءاً من معرّف الحزمة
+version = "1.0.0"
+description = "ScanTicket - scan product QR codes and build a priced ticket"
+dependencies = [
+    "flet",
+    "flet-webview-all",         # عرض صفحة الماسح داخل التطبيق
+    "flet-permission-handler",  # طلب إذن الكاميرا
+]
+
+[tool.flet]
+product = "ScanTicket"                           # الاسم تحت الأيقونة على الهاتف
+org = "com.alwifak"                              # معرّف الحزمة => com.alwifak.scanticket
+company = "Alwifak"
+copyright = "Copyright (C) 2026 Alwifak"
+permissions = ["camera"]
+icon_background = "#0D1522"
+
+[tool.flet.android]
+target_arch = ["arm64-v8a"]
+adaptive_icon_background = "#0D1522"
