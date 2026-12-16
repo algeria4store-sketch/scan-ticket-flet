@@ -1,5 +1,8 @@
+import asyncio
 import json
 import re
+import urllib.error
+import urllib.request
 
 import flet as ft
 
@@ -16,6 +19,10 @@ except Exception:
 
 APP_NAME = "ScanTicket"
 SCANNER_URL = "https://algeria4store-sketch.github.io/qr-scanner-page/scanner.html"
+CAPTURE_URL = "https://algeria4store-sketch.github.io/qr-scanner-page/capture.html"
+API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
+AI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]  # يجرّب الثاني إذا لم يوجد الأول
+PREF_KEY = "gemini_api_key"
 CURRENCY = "DA"
 
 PRIMARY = "#0F4C81"
@@ -84,6 +91,71 @@ def is_valid_url(text: str) -> bool:
     return bool(re.match(r"^https?://[^\s/$.?#].[^\s]*$", (text or "").strip(), re.IGNORECASE))
 
 
+VISION_PROMPT = (
+    "You are reading a photo of a retail product (grocery or store item). "
+    "Return ONLY a JSON object, no markdown, with exactly these keys: "
+    '"name": the full product name as written on the package, including brand, type and size/weight '
+    '(example: "mama couscous fin 500g"); '
+    '"details": one short line with other useful visible information (flavor, variety, quantity per pack, '
+    "origin, etc.) or an empty string. Keep the language and spelling of the package text. "
+    'If no product is visible return {"name": "", "details": ""}.'
+)
+
+
+def extract_json(text: str) -> dict:
+    """يستخرج أول كائن JSON من ردّ النموذج حتى لو أحاطه بنص أو ```."""
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("ردّ غير مفهوم من الذكاء الاصطناعي")
+    return json.loads(text[start : end + 1])
+
+
+def analyze_product_image(api_key: str, image_b64: str, media_type: str = "image/jpeg") -> dict:
+    """يرسل صورة المنتوج إلى Gemini ويعيد {'name': ..., 'details': ...}. عملية شبكة (تُنفَّذ في خيط خلفي)."""
+    body = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": VISION_PROMPT},
+                    {"inline_data": {"mime_type": media_type, "data": image_b64}},
+                ]
+            }
+        ],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }
+    payload = json.dumps(body).encode("utf-8")
+    last_error = "تعذر الاتصال"
+    for model in AI_MODELS:
+        req = urllib.request.Request(
+            f"{API_BASE}{model}:generateContent",
+            data=payload,
+            headers={"content-type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                msg = json.loads(exc.read().decode("utf-8")).get("error", {}).get("message", "")
+            except Exception:
+                msg = ""
+            if exc.code == 404:  # النموذج غير موجود: جرّب التالي
+                last_error = msg or "النموذج غير متاح"
+                continue
+            if exc.code == 429:
+                raise RuntimeError("تجاوزت الحد المجاني حالياً، انتظر قليلاً ثم أعد المحاولة") from exc
+            if exc.code in (400, 401, 403) and "key" in msg.lower():
+                raise RuntimeError("مفتاح API غير صحيح") from exc
+            raise RuntimeError(msg or f"خطأ {exc.code}") from exc
+
+        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts)
+        result = extract_json(text)
+        return {"name": str(result.get("name", "")).strip(), "details": str(result.get("details", "")).strip()}
+    raise RuntimeError(last_error)
+
+
 # ---------------------------------------------------------------------------
 # الواجهة
 # ---------------------------------------------------------------------------
@@ -100,7 +172,10 @@ def main(page: ft.Page):
 
     url_launcher = ft.UrlLauncher()
     permission_handler = fph.PermissionHandler() if fph is not None else None
-    for service in (url_launcher, permission_handler):
+    prefs = ft.SharedPreferences()
+    api_key = ""
+    scan_mode = "qr"
+    for service in (url_launcher, permission_handler, prefs):
         if service is None:
             continue
         try:
@@ -188,7 +263,14 @@ def main(page: ft.Page):
                 spacing=4,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Text(line["name"], size=13, color=TEXT, expand=True),
+                    ft.Column(
+                        spacing=0,
+                        expand=True,
+                        controls=[
+                            ft.Text(line["name"], size=13, color=TEXT),
+                            ft.Text(line.get("details", ""), size=11, color=MUTED, visible=bool(line.get("details"))),
+                        ],
+                    ),
                     num_field(str(line["qty"]), COL_QTE, on_qty),
                     num_field(fmt_money(line["pu"]) if line["pu"] else "", COL_PU, on_pu),
                     ft.Container(content=line["mt_text"], width=COL_MT, alignment=ft.Alignment.CENTER),
@@ -218,19 +300,24 @@ def main(page: ft.Page):
         page.update()
 
     # ---------- إضافة منتوج ----------
-    def add_product(name: str, price: float | None = None):
+    def add_product(name: str, price: float | None = None, qty: int = 1, details: str = ""):
         name = (name or "").strip()
         if not name:
             return
-        # نفس المنتوج ممسوح من قبل: نزيد الكمية فقط
+        # نفس المنتوج موجود: نزيد الكمية فقط
         for line in lines:
             if line["name"].lower() == name.lower():
-                line["qty"] += 1
+                line["qty"] += qty
+                if price:
+                    line["pu"] = price
+                    known_prices[name.lower()] = price
                 status_text.value = f"تمت زيادة الكمية: {name} (×{line['qty']})"
                 rebuild()
                 return
         pu = price if price is not None else known_prices.get(name.lower(), 0.0)
-        lines.append({"name": name, "qty": 1, "pu": pu})
+        if pu:
+            known_prices[name.lower()] = pu
+        lines.append({"name": name, "qty": qty, "pu": pu, "details": details})
         status_text.value = f"تمت إضافة: {name}" + ("" if pu else " — أدخل سعر الوحدة (pu)")
         rebuild()
 
@@ -242,7 +329,146 @@ def main(page: ft.Page):
             return
         add_product(name, price)
 
-    # ---------- الماسح ----------
+    # ---------- التصوير الذكي: تأكيد المنتوج وإدخال الكمية والسعر ----------
+    pending_img = ft.Image(src="", height=110, fit=ft.BoxFit.CONTAIN, visible=False)
+    name_field = ft.TextField(label="article (اسم المنتوج)", text_size=13, dense=True, border_color=BORDER)
+    details_field = ft.TextField(label="تفاصيل (اختياري)", text_size=12, dense=True, border_color=BORDER)
+    qty_field = ft.TextField(
+        label="qte", value="1", text_size=14, dense=True, border_color=BORDER, expand=True,
+        keyboard_type=ft.KeyboardType.NUMBER,
+    )
+    pu_field = ft.TextField(
+        label="pu (سعر الوحدة)", text_size=14, dense=True, border_color=BORDER, expand=True,
+        keyboard_type=ft.KeyboardType.NUMBER,
+    )
+
+    def hide_pending(e=None):
+        pending_card.visible = False
+        pending_img.visible = False
+        page.update()
+
+    def confirm_pending(e=None):
+        name = (name_field.value or "").strip()
+        if not name:
+            status_text.value = "اكتب اسم المنتوج أولاً"
+            page.update()
+            return
+        qty = max(1, int(parse_number(qty_field.value, 1)))
+        price = parse_number(pu_field.value) or None
+        pending_card.visible = False
+        pending_img.visible = False
+        add_product(name, price, qty, (details_field.value or "").strip())
+
+    pending_card = ft.Container(
+        visible=False,
+        bgcolor="#FFFFFF",
+        border_radius=10,
+        padding=12,
+        border=ft.Border.all(1.5, "#F59E0B"),
+        content=ft.Column(
+            spacing=8,
+            tight=True,
+            controls=[
+                ft.Text("تم التعرف على المنتوج — أدخل الكمية والسعر", size=13, weight=ft.FontWeight.BOLD, color=TEXT),
+                pending_img,
+                name_field,
+                details_field,
+                ft.Row(spacing=8, controls=[qty_field, pu_field]),
+                ft.Row(
+                    spacing=8,
+                    controls=[
+                        ft.Button("إضافة إلى الجدول", icon=ft.Icons.ADD_SHOPPING_CART, bgcolor="#15803D",
+                                  color="#FFFFFF", expand=True, on_click=confirm_pending),
+                        ft.TextButton("إلغاء", on_click=hide_pending),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+    def show_pending(result: dict, b64: str):
+        name_field.value = result.get("name", "")
+        details_field.value = result.get("details", "")
+        qty_field.value = "1"
+        known = known_prices.get(name_field.value.lower())
+        pu_field.value = fmt_money(known) if known else ""
+        try:
+            pending_img.src = b64
+            pending_img.visible = True
+        except Exception:
+            pending_img.visible = False
+        pending_card.visible = True
+        page.update()
+
+    async def _analyze_photo(raw: str):
+        b64 = (raw or "").split(",", 1)[-1].strip()
+        if not b64:
+            status_text.value = "لم تصل الصورة، أعد المحاولة"
+            page.update()
+            return
+        status_text.value = "جاري قراءة المنتوج بالذكاء الاصطناعي..."
+        page.update()
+        try:
+            result = await asyncio.to_thread(analyze_product_image, api_key, b64)
+        except Exception as exc:
+            status_text.value = f"تعذر التعرف على المنتوج ({exc})"
+            page.update()
+            return
+        if not result["name"]:
+            status_text.value = "لم أجد منتوجاً واضحاً في الصورة — قرّب الكاميرا وأعد المحاولة"
+            page.update()
+            return
+        status_text.value = "تأكد من الاسم ثم أدخل الكمية والسعر"
+        show_pending(result, b64)
+
+    # ---------- الإعدادات: مفتاح API ----------
+    key_field = ft.TextField(
+        label="مفتاح Gemini API (مجاني)", password=True, can_reveal_password=True,
+        text_size=13, dense=True, border_color=BORDER,
+    )
+
+    async def _save_key(e=None):
+        nonlocal api_key
+        api_key = (key_field.value or "").strip()
+        try:
+            await prefs.set(PREF_KEY, api_key)
+        except Exception:
+            pass
+        settings_card.visible = False
+        status_text.value = "تم حفظ المفتاح" if api_key else "تم حذف المفتاح"
+        page.update()
+
+    async def _load_key():
+        nonlocal api_key
+        try:
+            api_key = (await prefs.get(PREF_KEY)) or ""
+        except Exception:
+            api_key = ""
+        key_field.value = api_key
+        page.update()
+
+    def toggle_settings(e=None):
+        settings_card.visible = not settings_card.visible
+        page.update()
+
+    settings_card = ft.Container(
+        visible=False,
+        bgcolor="#FFFFFF",
+        border_radius=10,
+        padding=12,
+        border=ft.Border.all(1.5, BORDER),
+        content=ft.Column(
+            spacing=8,
+            tight=True,
+            controls=[
+                ft.Text("يُحفظ المفتاح على هذا الهاتف فقط ولا يُرفع إلى GitHub.", size=12, color=MUTED),
+                key_field,
+                ft.Button("حفظ", bgcolor=PRIMARY, color="#FFFFFF", on_click=lambda e: page.run_task(_save_key)),
+            ],
+        ),
+    )
+
+    # ---------- الماسح / الكاميرا داخل التطبيق ----------
     async def _open_url_async(target: str):
         try:
             await url_launcher.launch_url(target, mode=ft.LaunchMode.EXTERNAL_APPLICATION)
@@ -259,9 +485,13 @@ def main(page: ft.Page):
     def on_js_message(e):
         raw = getattr(e, "message_body", "")
         close_scanner()
-        handle_scanned(raw)
+        if scan_mode == "photo":
+            page.run_task(_analyze_photo, raw)
+        else:
+            handle_scanned(raw)
 
-    async def _open_scanner_inapp():
+    async def _open_webview(url: str, mode: str):
+        nonlocal scan_mode
         try:
             status = await permission_handler.request(fph.Permission.CAMERA)
         except Exception as exc:
@@ -273,8 +503,9 @@ def main(page: ft.Page):
             page.update()
             return
 
+        scan_mode = mode
         webview = FletWebviewAll(
-            url=SCANNER_URL,
+            url=url,
             expand=True,
             allow_webview_permissions=True,
             javascript_channels=["FletBridge"],
@@ -287,36 +518,57 @@ def main(page: ft.Page):
         ]
         scanner_holder.visible = True
         main_view.visible = False
-        status_text.value = "وجّه الكاميرا نحو الرمز"
+        status_text.value = "وجّه الكاميرا نحو المنتوج" if mode == "photo" else "وجّه الكاميرا نحو الرمز"
         page.update()
 
     def on_scan_click(e):
         status_text.value = "جاري تشغيل الكاميرا..."
         page.update()
         if use_inapp:
-            page.run_task(_open_scanner_inapp)
+            page.run_task(_open_webview, SCANNER_URL, "qr")
         else:
             page.run_task(_open_url_async, SCANNER_URL)
+
+    def on_photo_click(e):
+        if not api_key:
+            status_text.value = "أدخل مفتاح API أولاً من أيقونة الإعدادات ⚙"
+            settings_card.visible = True
+            page.update()
+            return
+        if not use_inapp:
+            status_text.value = "التصوير الذكي متاح داخل تطبيق الهاتف فقط"
+            page.update()
+            return
+        page.run_task(_open_webview, CAPTURE_URL, "photo")
 
     def on_clear(e):
         lines.clear()
         status_text.value = "تم مسح التذكرة"
         rebuild()
 
-    scan_button = ft.Button(
-        content=ft.Row(
-            alignment=ft.MainAxisAlignment.CENTER,
-            spacing=8,
-            controls=[
-                ft.Icon(ft.Icons.QR_CODE_SCANNER, color="#FFFFFF"),
-                ft.Text("مسح منتوج (QR)", color="#FFFFFF", size=16, weight=ft.FontWeight.BOLD),
-            ],
-        ),
-        width=float("inf"),
-        height=52,
-        bgcolor=PRIMARY,
-        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-        on_click=on_scan_click,
+    def big_button(icon, label: str, color: str, on_click) -> ft.Button:
+        return ft.Button(
+            content=ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=6,
+                controls=[
+                    ft.Icon(icon, color="#FFFFFF", size=20),
+                    ft.Text(label, color="#FFFFFF", size=14, weight=ft.FontWeight.BOLD),
+                ],
+            ),
+            expand=True,
+            height=52,
+            bgcolor=color,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+            on_click=on_click,
+        )
+
+    buttons_row = ft.Row(
+        spacing=8,
+        controls=[
+            big_button(ft.Icons.CAMERA_ALT, "تصوير منتوج", "#C2410C", on_photo_click),
+            big_button(ft.Icons.QR_CODE_SCANNER, "مسح QR", PRIMARY, on_scan_click),
+        ],
     )
 
     # إضافة يدوية (أو لاختبار الصيغ بدون كاميرا): اكتب الاسم أو "الاسم;السعر" ثم Enter
@@ -368,9 +620,11 @@ def main(page: ft.Page):
         spacing=10,
         expand=True,
         controls=[
-            scan_button,
+            buttons_row,
             manual_row,
             status_text,
+            settings_card,
+            pending_card,
             table_card,
             total_bar,
             ft.TextButton("مسح التذكرة", icon=ft.Icons.DELETE_SWEEP, on_click=on_clear),
@@ -384,11 +638,13 @@ def main(page: ft.Page):
             title=ft.Text(APP_NAME, color="#FFFFFF", weight=ft.FontWeight.BOLD),
             bgcolor=PRIMARY,
             center_title=True,
+            actions=[ft.IconButton(icon=ft.Icons.SETTINGS, icon_color="#FFFFFF", on_click=toggle_settings)],
         ),
         main_view,
         scanner_holder,
     )
     rebuild()
+    page.run_task(_load_key)
 
 
 if __name__ == "__main__":
