@@ -2,6 +2,11 @@ name: Build Android APK (ScanTicket)
 
 on:
   workflow_dispatch:
+    inputs:
+      embed_key:
+        description: "ضمّ مفتاح GEMINI_API_KEY في التطبيق (للاستعمال الشخصي فقط، لا توزّع هذا الملف)"
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -25,6 +30,14 @@ jobs:
 
       # الاسم والمعرّف والأذونات والمعمارية كلها في pyproject.toml.
       # رقم البناء فقط يزيد تلقائياً مع كل تشغيل ليقبل الهاتف التحديث فوق النسخة السابقة.
+      # يكتب المفتاح من GitHub Secrets في ملف يُدمج في التطبيق فقط (لا يُرفع إلى المستودع)
+      - name: Inject Gemini key
+        if: ${{ github.event.inputs.embed_key == 'true' }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python -c "import os; open('secret_key.py','w').write('GEMINI_API_KEY = ' + repr(os.environ.get('GEMINI_API_KEY','').strip()) + '\n')"
+
       - name: Build APK
         env:
           CI: "true"
@@ -37,3 +50,4 @@ jobs:
         with:
           name: ScanTicket-arm64-v8a
           path: build/apk/*.apk
+
