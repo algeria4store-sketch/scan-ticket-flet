@@ -18,6 +18,12 @@ from logic import (
 )
 
 try:
+    # يُنشأ هذا الملف تلقائياً أثناء البناء في GitHub Actions من الـ Secret، ولا يوجد في المستودع
+    from secret_key import GEMINI_API_KEY as DEFAULT_API_KEY
+except Exception:
+    DEFAULT_API_KEY = ""
+
+try:
     from flet_webview_all import FletWebviewAll
 except Exception:
     FletWebviewAll = None
@@ -34,6 +40,8 @@ CAPTURE_URL = "https://algeria4store-sketch.github.io/qr-scanner-page/capture.ht
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 AI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]  # يجرّب الثاني إذا لم يوجد الأول
 PREF_KEY = "gemini_api_key"
+KEYS_URL = "https://aistudio.google.com/api-keys"
+MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
 CURRENCY = "DA"
 
 PRIMARY = "#0F4C81"
@@ -74,6 +82,32 @@ def parse_product(raw: str):
     if len(parts) >= 2 and re.fullmatch(r"[\d\s.,]+(DA|DZD|da)?", parts[-1].strip()):
         return " ".join(parts[:-1]), parse_number(parts[-1])
     return " ".join(parts), None
+
+
+def clean_key(text: str) -> str:
+    """ينظّف ما لصقه المستخدم: يحذف المسافات والأسطر وعلامات الاقتباس ويأخذ أول كلمة."""
+    parts = str(text or "").strip().strip("\"'`").split()
+    return parts[0].strip("\"'`") if parts else ""
+
+
+def check_api_key(key: str) -> tuple[bool, str]:
+    """يتأكد أن المفتاح صالح بطلب خفيف (قائمة النماذج). يعيد (صالح؟، رسالة بالعربية)."""
+    if len(key) < 20:
+        return False, "المفتاح قصير جداً — تأكد أنك نسخته كاملاً"
+    req = urllib.request.Request(MODELS_URL, headers={"x-goog-api-key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return (True, "✔ المفتاح يعمل") if resp.status == 200 else (False, f"رد غير متوقع ({resp.status})")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:  # المفتاح صالح لكن الحصة مؤقتاً منتهية
+            return True, "✔ المفتاح صالح (الحصة منتهية مؤقتاً)"
+        if exc.code in (400, 401):
+            return False, "المفتاح غير صحيح — ارجع إلى صفحة جوجل وانسخه كاملاً"
+        if exc.code == 403:
+            return False, "جوجل رفضت المفتاح (قد يكون بلدك أو حسابك غير مدعوم) — جرّب حساب Gmail آخر"
+        return False, f"تعذر التحقق (خطأ {exc.code})"
+    except Exception:
+        return False, "تعذر الاتصال — تأكد من الإنترنت ثم أعد المحاولة"
 
 
 def is_valid_url(text: str) -> bool:
@@ -208,9 +242,10 @@ def main(page: ft.Page):
     url_launcher = ft.UrlLauncher()
     permission_handler = fph.PermissionHandler() if fph is not None else None
     prefs = ft.SharedPreferences()
-    api_key = ""
+    clipboard = ft.Clipboard()
+    api_key = DEFAULT_API_KEY
     scan_mode = "qr"
-    for service in (url_launcher, permission_handler, prefs):
+    for service in (url_launcher, permission_handler, prefs, clipboard):
         if service is None:
             continue
         try:
@@ -464,25 +499,76 @@ def main(page: ft.Page):
         text_size=13, dense=True, border_color=BORDER,
     )
 
-    async def _save_key(e=None):
+    async def _store_key(value: str):
         nonlocal api_key
-        api_key = (key_field.value or "").strip()
+        api_key = value or DEFAULT_API_KEY
         try:
-            await prefs.set(PREF_KEY, api_key)
+            await prefs.set(PREF_KEY, value)
         except Exception:
             pass
+
+    async def _verify_and_save(candidate: str, from_onboard: bool):
+        """يتحقق من المفتاح ثم يحفظه. عند النجاح يعود التطبيق إلى الشاشة الرئيسية."""
+        def say(msg: str):
+            onboard_msg.value = msg
+            status_text.value = msg
+            page.update()
+
+        say("جاري التحقق من المفتاح...")
+        ok, msg = await asyncio.to_thread(check_api_key, candidate)
+        if not ok:
+            say(msg)
+            return
+        await _store_key(candidate)
+        key_field.value = candidate
+        key_input.value = ""
         settings_card.visible = False
-        status_text.value = "تم حفظ المفتاح" if api_key else "تم حذف المفتاح"
-        page.update()
+        status_text.value = msg + " — يمكنك الآن تصوير المنتوجات"
+        show_view("main")
+
+    async def _save_key(e=None):
+        candidate = clean_key(key_field.value)
+        if not candidate:
+            await _store_key("")
+            status_text.value = "تم حذف المفتاح"
+            settings_card.visible = False
+            page.update()
+            return
+        await _verify_and_save(candidate, from_onboard=False)
+
+    async def _paste_key(e=None):
+        try:
+            text = await clipboard.get()
+        except Exception:
+            text = ""
+        candidate = clean_key(text)
+        if not candidate:
+            onboard_msg.value = "الحافظة فارغة — اضغط Copy بجانب المفتاح في صفحة جوجل ثم عد إلى هنا"
+            page.update()
+            return
+        key_input.value = candidate
+        await _verify_and_save(candidate, from_onboard=True)
+
+    async def _submit_typed_key(e=None):
+        candidate = clean_key(key_input.value)
+        if not candidate:
+            onboard_msg.value = "الصق المفتاح في الخانة أولاً"
+            page.update()
+            return
+        await _verify_and_save(candidate, from_onboard=True)
 
     async def _load_key():
-        nonlocal api_key
+        stored = ""
         try:
-            api_key = (await prefs.get(PREF_KEY)) or ""
+            stored = (await prefs.get(PREF_KEY)) or ""
         except Exception:
-            api_key = ""
-        key_field.value = api_key
-        page.update()
+            pass
+        await _store_key(stored)
+        key_field.value = stored   # لا نعرض المفتاح المدمج في الخانة
+        if not api_key:
+            show_view("onboard")   # لا مفتاح: اعرض شاشة الترحيب
+        else:
+            page.update()
 
     def toggle_settings(e=None):
         settings_card.visible = not settings_card.visible
@@ -500,7 +586,8 @@ def main(page: ft.Page):
             controls=[
                 ft.Text("يُحفظ المفتاح على هذا الهاتف فقط ولا يُرفع إلى GitHub.", size=12, color=MUTED),
                 key_field,
-                ft.Button("حفظ", bgcolor=PRIMARY, color="#FFFFFF", on_click=lambda e: page.run_task(_save_key)),
+                ft.Button("تحقق وحفظ", bgcolor=PRIMARY, color="#FFFFFF", on_click=lambda e: page.run_task(_save_key)),
+                ft.Text("اترك الخانة فارغة ثم اضغط «تحقق وحفظ» لحذف المفتاح.", size=11, color=MUTED),
             ],
         ),
     )
@@ -525,6 +612,7 @@ def main(page: ft.Page):
         main_view.visible = name == "main"
         receipt_view.visible = name == "receipt"
         report_view.visible = name == "report"
+        onboard_view.visible = name == "onboard"
         scanner_holder.visible = False
         page.update()
 
@@ -940,6 +1028,73 @@ def main(page: ft.Page):
 
     scanner_holder = ft.Column(spacing=8, expand=True, visible=False)
 
+    # ---------- شاشة الترحيب: الحصول على المفتاح المجاني ----------
+    onboard_msg = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color="#B91C1C")
+    key_input = ft.TextField(
+        label="أو الصق المفتاح هنا", dense=True, text_size=13, border_color=BORDER,
+        on_submit=lambda e: page.run_task(_submit_typed_key),
+    )
+
+    def step_card(number: str, title: str, subtitle: str = "", action: ft.Control | None = None) -> ft.Control:
+        text_col = [ft.Text(title, size=14, weight=ft.FontWeight.BOLD, color=TEXT)]
+        if subtitle:
+            text_col.append(ft.Text(subtitle, size=12, color=MUTED))
+        if action is not None:
+            text_col.append(action)
+        return ft.Container(
+            bgcolor="#FFFFFF", border_radius=12, padding=12, border=ft.Border.all(1.5, BORDER),
+            content=ft.Row(
+                vertical_alignment=ft.CrossAxisAlignment.START, spacing=10,
+                controls=[
+                    ft.Container(
+                        width=30, height=30, border_radius=15, bgcolor=PRIMARY, alignment=ft.Alignment.CENTER,
+                        content=ft.Text(number, color="#FFFFFF", weight=ft.FontWeight.BOLD),
+                    ),
+                    ft.Column(spacing=6, expand=True, tight=True, controls=text_col),
+                ],
+            ),
+        )
+
+    onboard_view = ft.Column(
+        visible=False, expand=True, spacing=10, scroll=ft.ScrollMode.AUTO,
+        controls=[
+            ft.Text("مرحباً بك في ScanTicket 👋", size=20, weight=ft.FontWeight.BOLD, color=TEXT),
+            ft.Text(
+                "لقراءة المنتوجات والقسائم بالكاميرا يحتاج التطبيق إلى مفتاح Google مجاني. "
+                "تحصل عليه مرة واحدة فقط في أقل من دقيقتين.",
+                size=13, color=MUTED,
+            ),
+            step_card(
+                "1", "افتح صفحة المفاتيح وسجّل الدخول بحساب Gmail",
+                action=ft.Button(
+                    "فتح صفحة جوجل", icon=ft.Icons.OPEN_IN_NEW, bgcolor=PRIMARY, color="#FFFFFF",
+                    on_click=lambda e: page.run_task(_open_url_async, KEYS_URL),
+                ),
+            ),
+            step_card(
+                "2", "أنشئ المفتاح ثم انسخه",
+                "اضغط Create API key (أو «Créer une clé API»)، وبعدها اضغط أيقونة النسخ Copy بجانب المفتاح.",
+            ),
+            step_card(
+                "3", "ارجع إلى هنا والصقه بلمسة واحدة",
+                action=ft.Button(
+                    "لصق المفتاح من الحافظة", icon=ft.Icons.CONTENT_PASTE, bgcolor="#15803D", color="#FFFFFF",
+                    on_click=lambda e: page.run_task(_paste_key),
+                ),
+            ),
+            key_input,
+            onboard_msg,
+            ft.Text(
+                "الخصوصية: الصور التي تصوّرها تُرسل إلى Google لقراءتها باستعمال مفتاحك أنت. "
+                "لا تصوّر ما فيه بيانات شخصية. المفتاح يبقى على هاتفك فقط.",
+                size=11, color=MUTED,
+            ),
+            ft.TextButton(
+                "ابدأ بدون مفتاح (مسح QR والإضافة اليدوية فقط)", on_click=lambda e: show_view("main"),
+            ),
+        ],
+    )
+
     page.add(
         ft.AppBar(
             title=ft.Text(APP_NAME, color="#FFFFFF", weight=ft.FontWeight.BOLD),
@@ -948,6 +1103,7 @@ def main(page: ft.Page):
             actions=[ft.IconButton(icon=ft.Icons.SETTINGS, icon_color="#FFFFFF", on_click=toggle_settings)],
         ),
         main_view,
+        onboard_view,
         receipt_view,
         report_view,
         scanner_holder,
